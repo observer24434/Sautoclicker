@@ -27,6 +27,8 @@ sh install.sh
 
 The installer installs Python and Tk, sets up the permissions, and adds Sautoclicker to your app menu. Do not run it with `sudo`; it asks for your password itself when needed.
 
+It also adds a `sautoclicker` command to `~/.local/bin`, so you can start the app from any terminal. If your terminal says the command is not found, add `~/.local/bin` to your `PATH`.
+
 Supported package managers:
 
 | Distros | Package manager |
@@ -87,7 +89,8 @@ You can also stop by moving the mouse onto the **Stop** button, using a click li
 Run the built-in check and read what it says:
 
 ```sh
-python3 ~/.local/share/sautoclicker/sautoclicker.py --check
+sautoclicker --check                # after install.sh
+python3 sautoclicker.py --check     # from inside the cloned repo folder
 ```
 
 - The badge in the app should say **uinput**. If it says **slow mode** or **xtest**, the check tells you why (usually: log out and back in once).
