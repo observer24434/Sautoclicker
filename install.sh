@@ -22,6 +22,7 @@ INSTALL_DIR="$HOME/.local/share/$APP_ID"
 ICON_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
 DESKTOP_DIR="$HOME/.local/share/applications"
 DESKTOP_FILE="$DESKTOP_DIR/$APP_ID.desktop"
+BIN_DIR="$HOME/.local/bin"
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mWarning:\033[0m %s\n' "$*" >&2; }
@@ -36,7 +37,7 @@ for a in "$@"; do
         --no-system) NO_SYSTEM=1 ;;
         --uninstall)
             say "Removing $APP_NAME"
-            rm -rf "$INSTALL_DIR" "$DESKTOP_FILE" "$ICON_DIR/$APP_ID.png"
+            rm -rf "$INSTALL_DIR" "$DESKTOP_FILE" "$ICON_DIR/$APP_ID.png" "$BIN_DIR/$APP_ID"
             command -v update-desktop-database >/dev/null && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
             say "Done. Your settings in ~/.config/$APP_ID were kept. (The uinput permission rule was left in place; remove /etc/udev/rules.d/99-uinput.rules yourself if you want.)"
             exit 0 ;;
@@ -1450,6 +1451,15 @@ StartupWMClass=$APP_NAME
 Keywords=autoclicker;clicker;mouse;
 EOF
 chmod +x "$DESKTOP_FILE"
+
+# terminal command: "sautoclicker" (a tiny launcher that knows where the app is)
+mkdir -p "$BIN_DIR"
+printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$PY" "$INSTALL_DIR/$APP_ID.py" > "$BIN_DIR/$APP_ID"
+chmod +x "$BIN_DIR/$APP_ID"
+case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) warn "$BIN_DIR is not in your PATH, so the 'sautoclicker' command needs the full path ($BIN_DIR/$APP_ID)." ;;
+esac
 
 command -v update-desktop-database >/dev/null && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
