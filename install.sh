@@ -10,7 +10,7 @@
 #  Do NOT run it with sudo; it asks for sudo itself when needed.
 # ============================================================================
 # allow "sh install.sh" as well as "bash install.sh"
-if [ -z "$BASH_VERSION" ] && command -v bash >/dev/null 2>&1; then exec bash "$0" "$@"; fi
+if [ -z "$BASH_VERSION" ] && [ -f "$0" ] && command -v bash >/dev/null 2>&1; then exec bash "$0" "$@"; fi
 
 set -e
 
@@ -44,31 +44,44 @@ for a in "$@"; do
 done
 
 # -------------------------------------------------- 1. system packages + uinput
+pkg_warn() { warn "Some packages could not be installed (they may already be present). Continuing."; }
+
 if [ "$NO_SYSTEM" = "0" ]; then
     say "Installing dependencies (sudo password may be asked)"
     if command -v pacman >/dev/null; then
-        sudo pacman -S --needed --noconfirm python tk libxtst
+        sudo pacman -S --needed --noconfirm python tk libxtst || pkg_warn
         sudo pacman -S --needed --noconfirm python-pynput || true
     elif command -v apt >/dev/null; then
-        sudo apt update && sudo apt install -y python3 python3-tk libxtst6
+        sudo apt update || warn "apt update failed (a broken repo?). Trying to install anyway."
+        sudo apt install -y python3 python3-tk libxtst6 || pkg_warn
         sudo apt install -y python3-pynput || true
     elif command -v dnf >/dev/null; then
-        sudo dnf install -y python3 python3-tkinter libXtst
+        sudo dnf install -y python3 python3-tkinter libXtst || pkg_warn
         sudo dnf install -y python3-pynput || true
     elif command -v zypper >/dev/null; then
-        sudo zypper install -y python3 python3-tk libXtst6
+        sudo zypper install -y python3 python3-tk libXtst6 || pkg_warn
         sudo zypper install -y python3-pynput || true
+    elif command -v xbps-install >/dev/null; then
+        sudo xbps-install -Sy python3 python3-tkinter libXtst || pkg_warn
+    elif command -v apk >/dev/null; then
+        sudo apk add python3 python3-tkinter libxtst || pkg_warn
+    elif command -v rpm-ostree >/dev/null; then
+        warn "Immutable Fedora system (Silverblue/Kinoite/Bazzite...). If Tk is missing, run:"
+        warn "    rpm-ostree install python3-tkinter   (then reboot)"
+        warn "or run this installer inside a toolbox/distrobox container."
     else
-        warn "Unknown package manager. Install manually: python3 and tkinter."
+        warn "Unknown package manager. Install manually: python3 and tkinter (and optionally pynput)."
     fi
 
     say "Setting up /dev/uinput access (needed for the fastest clicking)"
     sudo modprobe uinput || true
     echo uinput | sudo tee /etc/modules-load.d/uinput.conf >/dev/null
+    # the 'input' group also lets the app see the F6 key on Wayland
+    getent group input >/dev/null 2>&1 || sudo groupadd -r input || true
     echo 'KERNEL=="uinput", GROUP="input", MODE="0660", TAG+="uaccess"' \
         | sudo tee /etc/udev/rules.d/99-uinput.rules >/dev/null
     sudo udevadm control --reload-rules || true
-    sudo udevadm trigger || true
+    sudo udevadm trigger --name-match=uinput || true
     if ! id -nG "$USER" | tr ' ' '\n' | grep -qx input; then
         sudo usermod -aG input "$USER" || warn "Could not add you to the 'input' group."
         NEED_RELOGIN=1
@@ -93,17 +106,22 @@ Click methods (no subprocess per click, so they are very fast):
   macOS   : Quartz CGEvent (built in, needs Accessibility permission)
 
 Clicks happen at the current mouse pointer position.
+Global F6 hotkey: Windows RegisterHotKey, Linux pynput (X11) or evdev (Wayland), window-only on macOS.
 Settings are saved automatically. The look follows the system dark / light setting.
 Run with --check to print diagnostics.
 """
 import ctypes
 import ctypes.util
 import errno
+import glob
+import importlib.util
 import json
 import os
 import queue
 import re
+import select
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -601,6 +619,105 @@ def win_hotkey_loop(on_press, on_fail, user32=None):
         on_fail()
 
 
+# --- Linux: global F6 through evdev. Works on Wayland AND X11 on any distro (pure Python).
+# It needs read access to /dev/input (the 'input' group, which install.sh sets up) and only
+# looks for the F6 key press: nothing is stored or logged.
+INPUT_GLOB = "/dev/input/event*"
+EVIOCGBIT_KEY = 0x80604521        # _IOC(READ, 'E', 0x20 + EV_KEY, 96 bytes)
+KEY_A, KEY_F6 = 30, 64
+EVFMT = "llHHi"                   # struct input_event
+EVSIZE = struct.calcsize(EVFMT)
+
+
+def _is_keyboard(fd, keycode=KEY_F6):
+    """True if this evdev device is a keyboard that has the hotkey (and letters)."""
+    import fcntl
+    try:
+        bits = fcntl.ioctl(fd, EVIOCGBIT_KEY, b"\0" * 96)
+    except OSError:
+        return False
+    return all((bits[k // 8] >> (k % 8)) & 1 for k in (KEY_A, keycode))
+
+
+def evdev_keyboards():
+    """Paths of keyboards we are allowed to read (empty if no permission)."""
+    found = []
+    for path in sorted(glob.glob(INPUT_GLOB)):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            if _is_keyboard(fd):
+                found.append(path)
+        finally:
+            os.close(fd)
+    return found
+
+
+def hotkey_mode():
+    """How the global F6 hotkey will work: windows / pynput / evdev / window (focused window only)."""
+    if IS_WIN:
+        return "windows"
+    if IS_MAC:
+        return "window"
+    if (not is_wayland() and os.environ.get("DISPLAY")
+            and importlib.util.find_spec("pynput") is not None):
+        return "pynput"
+    return "evdev" if evdev_keyboards() else "window"
+
+
+def evdev_hotkey_loop(on_press, keycode=KEY_F6, rescan=3.0):
+    """Runs in its own daemon thread. Calls on_press() each time the key goes down.
+    Keyboards plugged in later are picked up by the periodic rescan."""
+    fds = {}        # fd -> path
+    skipped = set()  # paths that are not keyboards / not readable (until they disappear)
+    last_scan = -rescan
+    while True:
+        try:
+            now = time.monotonic()
+            if now - last_scan >= rescan:
+                last_scan = now
+                listed = set(glob.glob(INPUT_GLOB))
+                skipped &= listed
+                for path in sorted(listed - skipped - set(fds.values())):
+                    try:
+                        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                    except OSError:
+                        skipped.add(path)
+                        continue
+                    if _is_keyboard(fd, keycode):
+                        fds[fd] = path
+                    else:
+                        os.close(fd)
+                        skipped.add(path)
+            if not fds:
+                time.sleep(1.0)
+                continue
+            ready, _, _ = select.select(list(fds), [], [], 1.0)
+            for fd in ready:
+                try:
+                    data = os.read(fd, EVSIZE * 32)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    data = b""
+                if not data:  # keyboard unplugged
+                    fds.pop(fd, None)
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    continue
+                for off in range(0, len(data) - EVSIZE + 1, EVSIZE):
+                    _s, _u, etype, code, value = struct.unpack_from(EVFMT, data, off)
+                    if etype == EV_KEY and code == keycode and value == 1:
+                        on_press()
+        except Exception:
+            log_error(traceback.format_exc())
+            time.sleep(1.0)
+
+
 # --- macOS: Quartz CGEvent through ctypes (no extra packages)
 class CGPoint(ctypes.Structure):
     _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
@@ -736,6 +853,7 @@ def run_check():
         _p(f"  uinput    : {uinput_problem() or 'ok'}")
     active = detect_backend_name()
     _p(f"  using     : {active or 'nothing (no click method found)'}")
+    _p(f"  hotkey F6 : {hotkey_mode()}")
     pre = preflight()
     if pre:
         _p(f"  WARNING   : {pre}")
@@ -1016,6 +1134,9 @@ class App:
             return f"Slow mode (much slower). uinput is not usable: {reason}.", "warn"
         if self.backend_name == "xtest":
             return f"Using X11 mode. For Wayland support, fix uinput: {reason}.", "warn"
+        if hotkey_mode() == "window":
+            return ("Ready. F6 only works while this window is focused "
+                    "(log out and back in once to enable it everywhere).", "info")
         return "Ready. Press Start, then move the mouse to your target.", "info"
 
     def row(self, parent, r, title, hint, widget):
@@ -1124,14 +1245,20 @@ class App:
             return
         if IS_MAC:
             return  # a global key listener can crash Tk on macOS; use the window F6 + corner stop
-        # Linux: works on X11 if pynput is installed; on Wayland F6 only works with this window focused
-        try:
-            from pynput import keyboard
-            listener = keyboard.GlobalHotKeys({"<f6>": lambda: self.ui(self.toggle)})
-            listener.daemon = True
-            listener.start()
-        except Exception:
-            pass
+        # Linux: pynput on X11; evdev on Wayland (or if pynput is missing); else only this window
+        mode = hotkey_mode()
+        if mode == "pynput":
+            try:
+                from pynput import keyboard
+                listener = keyboard.GlobalHotKeys({"<f6>": lambda: self.ui(self.toggle)})
+                listener.daemon = True
+                listener.start()
+                return
+            except Exception:
+                mode = "evdev"
+        if mode == "evdev":
+            threading.Thread(target=evdev_hotkey_loop, daemon=True,
+                             args=(lambda: self.ui(self.toggle),)).start()
 
     # ---- start / stop
     def toggle(self):
@@ -1335,5 +1462,5 @@ say "Checking the installation"
 say "$APP_NAME installed! Find it in your app menu."
 if [ -n "$NEED_RELOGIN" ]; then
     echo "    IMPORTANT: log out and back in once so the 'input' group takes effect."
-    echo "    (Until then it may run in a slower fallback mode.)"
+    echo "    (Until then it may run in a slower fallback mode and F6 may only work inside the window.)"
 fi
